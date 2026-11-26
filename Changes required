@@ -1,0 +1,288 @@
+Worked for 1m 52s
+
+Not completely correct yet. I inspected your newly uploaded `document-parsing-main (1).zip` and compared it with your previous project.
+
+You have successfully implemented separate source and destination storage types, but the cross-storage implementation is incomplete in three important areas: Swagger, image routing and searchable PDF routing.
+
+### 1\. Current implementation status
+
+| Component                                             | Status                    |
+| ----------------------------------------------------- | ------------------------- |
+| GCS → Azure document download and JSON upload routing | Implemented               |
+| Azure → GCS document download and JSON upload routing | Implemented               |
+| Azure → Azure backward compatibility                  | Retained by design        |
+| GCS → GCS backward compatibility                      | Retained by design        |
+| Independent source/destination validation             | Implemented               |
+| SQL persistence code                                  | Database changes required |
+| Cross-storage image/chart routing                     | Incorrect                 |
+| Cross-storage searchable PDF routing                  | Incorrect                 |
+| Cross-storage Swagger YAML                            | Not updated               |
+| Failed-document response DTO                          | Incomplete                |
+| Existing ADI parsing engine                           | Unchanged                 |
+
+### 2\. Your new approach is valid
+
+Your latest code uses two new document-level properties in `RequestDocumentDTO.cs`:
+
+```csharp
+public string? SourceStorageType { get; set; }
+public string? DestinationStorageType { get; set; }
+```
+
+This is different from the nested file-level approach I previously suggested, but it is also a valid design. You do not need to change your architecture again. We can continue with your current approach.
+
+Your `DocumentProcessor.cs` correctly resolves these two properties separately for reading the document and uploading the final JSON.
+
+### 3\. What exactly needs to be fixed?
+
+### Fix 1 — `DocumentContextBuilder.cs`
+
+Location:
+
+```text
+GenAIDocumentParser.Service/
+  Execution/DocumentContextBuilder.cs
+```
+
+At line 17, your code still uses:
+
+```csharp
+Helper.AddOrUpdateKeyValue(
+    context, "StorageType", doc.StorageType);
+```
+
+The chart and image extractor uses this value to determine where to upload images. It should use the destination storage type instead.
+
+Replace it with:
+
+```csharp
+Helper.AddOrUpdateKeyValue(
+    context,
+    "StorageType",
+    string.IsNullOrWhiteSpace(doc.DestinationStorageType)
+        ? doc.StorageType
+        : doc.DestinationStorageType.Trim()
+);
+```
+
+### Fix 2 — `DocumentParserDispatcher.cs`
+
+Location:
+
+```text
+GenAIDocumentParser.Service/
+  Execution/DocumentParserDispatcher.cs
+```
+
+At line 33, your searchable PDF conversion still receives `doc.StorageType`.
+
+Replace the conversion call with:
+
+```csharp
+stream = await searchablePdfService
+    .ConvertToSearchablePdfAsync(
+        stream,
+        doc.DestinationSearchableFile,
+        fileName,
+        string.IsNullOrWhiteSpace(doc.DestinationStorageType)
+            ? doc.StorageType
+            : doc.DestinationStorageType.Trim()
+    );
+```
+
+Otherwise, your JSON might be uploaded to GCS while the searchable PDF attempts to upload to Azure.
+
+For both fixes, the most maintainable approach would be to centralize storage-type resolution in `DocumentDetails.cs`, so all processing components use exactly the same fallback logic.
+
+### Fix 3 — Swagger `openapi.yaml`
+
+I compared the embedded YAML with your previous ZIP. They are identical.
+
+Your current Swagger does not contain:
+
+```yaml
+sourceStorageType:
+  type: string
+  nullable: true
+  enum:
+    - "blob"
+    - "gcs"
+    - null
+
+destinationStorageType:
+  type: string
+  nullable: true
+  enum:
+    - "blob"
+    - "gcs"
+    - null
+```
+
+I have corrected the YAML according to your latest C# implementation, not the previous nested-storage design.
+
+openapi-cross-storage-top-level.yaml
+
+Four storage combinations20/20 static schema checks passed27 internal references verified
+
+Download corrected Swagger YAML
+
+Rename it to `openapi.yaml` and replace the file inside `GenAIDocumentParser.API`.
+
+### Fix 4 — SQL database
+
+Unlike my previous approach, your latest implementation uses two additional SQL columns:
+
+```sql
+SourceStorageType
+DestinationStorageType
+```
+
+I checked the following files, and they now reference these columns correctly:
+
+* API `SQLQuery.cs`
+
+* Service `SQLQuery.cs`
+
+* `DocumentRepository.cs`
+
+* `DocumentDBInteraction.cs`
+
+But your ZIP does not contain a database migration script.
+
+Open SSMS, select your application's database and run this read-only query:
+
+```sql
+SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_NAME = 'DocumentDetails'
+AND COLUMN_NAME IN (
+    'StorageType',
+    'SourceStorageType',
+    'DestinationStorageType'
+);
+```
+
+You should see three columns.
+
+Expected result — illustrative
+
+| COLUMN_NAME            | Nullable               |
+| ---------------------- | ---------------------- |
+| StorageType            | Existing configuration |
+| SourceStorageType      | YES                    |
+| DestinationStorageType | YES                    |
+
+If the two new columns do not exist, your API inserts and Worker SELECT queries can fail, even for older Azure requests.
+
+Confirm the database schema before applying any SQL changes.
+
+### Fix 5 — Failed-document response
+
+Your `ResponseDocumentDTO.cs` is still missing the new properties.
+
+Add:
+
+```csharp
+public string? SourceStorageType { get; set; }
+public string? DestinationStorageType { get; set; }
+```
+
+Also map both SQL columns into the response object in `DocumentRepository.cs`.
+
+This ensures `getFailedStatusByRequestId` can show which source and destination providers were selected. After implementing this mapping, add the two fields to the Swagger response schema as well. The downloadable YAML currently preserves the existing response contract.
+
+### 4\. Correct payload format for your latest code
+
+Your latest code expects the storage types at the document level, not inside `sourceFile` and `destinationFile`.
+
+### Cross-storage payload generator
+
+Source storage
+
+Azure Blob
+
+GCS
+
+Destination storage
+
+Azure Blob
+
+GCS
+
+Convert to searchable PDF
+
+Generated JSON payload
+
+ Copy
+
+\[ { "productClientId": "01", "productProjectId": "001", "airaRequestId": "CROSS-STORAGE-TEST-001", "key": "cross-storage-test-001", "storageType": "gcs", "sourceStorageType": "gcs", "destinationStorageType": "blob", "sourceFile": { "connectionString": null, "connectionSASString": null, "containerName": "your-gcs-bucket", "filePath": "incoming/sample.pdf" }, "destinationFile": { "connectionString": "<azure-storage-connection-string>", "connectionSASString": null, "containerName": "output", "filePath": "parsed" }, "isForcedParsing": true, "convertToSearchable": false, "destinationSearchableFile": null, "searchablePages": null } \]
+
+Replace the sample credentials, bucket, client/project IDs and file paths with your actual test configuration.
+
+### 5\. Does your validation work correctly?
+
+The main directional validation is implemented correctly in `JsonValidation.cs`.
+
+| Validation                 | Azure source/destination | GCS source/destination               |
+| -------------------------- | ------------------------ | ------------------------------------ |
+| Container/bucket           | Required                 | Required                             |
+| File path                  | Required                 | Required                             |
+| Connection string or SAS   | Required                 | Optional with configured credentials |
+| Common document fields     | Same                     | Same                                 |
+| Metadata                   | Same                     | Same                                 |
+| Searchable PDF destination | Required when enabled    | Required when enabled                |
+
+There are still two edge cases in your backend:
+
+* Invalid storage types such as `"gcss"` fall through to shared-storage validation instead of being rejected. Explicitly validate the new directional fields.
+
+* `BlobFileHandler.cs` uses `IsNullOrEmpty` to select credentials, whereas validation uses `IsNullOrWhiteSpace`. Use consistent checks to prevent whitespace credentials from passing validation but failing authentication.
+
+### 6\. Final file-by-file assessment
+
+| File                        | Action                              |
+| --------------------------- | ----------------------------------- |
+| RequestDocumentDTO.cs       | Keep                                |
+| DocumentDetails.cs          | Keep; preferably centralize routing |
+| DocumentProcessor.cs        | Main cross-storage routing correct  |
+| JsonValidation.cs           | Minor validation improvement        |
+| DocumentContextBuilder.cs   | Fix                                 |
+| DocumentParserDispatcher.cs | Fix                                 |
+| ResponseDocumentDTO.cs      | Update                              |
+| DocumentRepository.cs       | Add response mapping                |
+| DocumentDBInteraction.cs    | Keep                                |
+| Both SQLQuery.cs files      | Keep                                |
+| BlobFileHandler.cs          | Minor credential fix                |
+| GcsFileHandler.cs           | Keep                                |
+| DelegatingFileHandler.cs    | Keep                                |
+| MSSQLTransactorNew.cs       | Previous initialization issue fixed |
+| openapi.yaml                | Replace                             |
+| SQL database                | Verify new columns                  |
+
+### 7\. Testing after the corrections
+
+Cross-storage testing
+
+0/9 completed
+
+Azure → Azure (old payload)
+
+GCS → GCS (old payload)
+
+GCS → Azure
+
+Azure → GCS
+
+Cross-storage chart and image upload
+
+Cross-storage searchable PDF upload
+
+SQL persistence of both storage types
+
+Invalid storage and credential validation
+
+Compare parsed JSON across all four combinations
+
+My conclusion: Tumhara main cross-storage implementation sahi hai. Architecture dobara change karne ki zarurat nahi hai. But abhi sirf document download aur JSON upload ki routing properly separated hai. Images, searchable PDFs, Swagger and failed-document responses still need the corrections above.
+
+I inspected the actual new ZIP, compared the changed files and tested the corrected YAML schema. I have not modified your ZIP, compiled the C# application or executed live SQL, Azure, GCS or ADI operations. Those tests remain necessary before marking the implementation complete.
